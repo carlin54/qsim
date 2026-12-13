@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: pip install -e '.[dev]'
+      - run: ruff check pyqsim tests examples
+      - name: Unit tests (Python reference model)
+        run: pytest -q tests/unit
+
+  vm-tests:
+    name: VM tests (Linux ${{ matrix.kver }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        kver: ["6.18.67", "7.3.8"]
+    env:
+      KVER: ${{ matrix.kver }}
+      QSIM_VM_DIR: ${{ github.workspace }}/.qsim-vm
+      VM_TIMEOUT: "3600"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install build and VM dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev dwarves \
+            qemu-system-x86 busybox-static
+          pip install virtme-ng
+          python -m venv .venv
+          .venv/bin/pip install -e '.[dev]'
+
+      # A full KASAN build is several GB of objects, too big to cache well,
+      # so CI builds the kernel each run (about 20 minutes on a hosted runner).
+      - name: Build debug kernel
+        run: make kernel
+
+      - name: Build qsim.ko (W=1, warnings are errors)
+        run: make module KDIR="$QSIM_VM_DIR/linux-$KVER" KCFLAGS=-Werror
+
+      - name: Run the test suite in the VM
+        run: QSIM_REQUIRE_DEVICE=1 scripts/vm-run.sh test
+
+      - name: Upload kernel log and results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vm-logs-${{ matrix.kver }}
+          path: .vm-logs/
+          if-no-files-found: ignore

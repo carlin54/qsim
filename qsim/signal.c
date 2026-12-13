@@ -1,544 +1,304 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Signal processing functions for qsim
+ * qsim signal chain model.
+ *
+ *   DAC code --> [ clamp ] --> [ delay | gain | noise | distortion ] --> loopback
+ *   loopback --> [ resample | gain | offset | noise | quantise ] --> ADC code
+ *
+ * Every function here runs with st->lock held. All arithmetic is integer
+ * (milli-units, ppm and fixed point), as floating point is not available
+ * in kernel context.
  */
 
-#include "qsim.h"
+#include <linux/fixp-arith.h>
 #include <linux/math64.h>
+
+#include "qsim.h"
+
+/* Uniform noise in [-amp, +amp]. */
+static int qsim_uniform_noise(u32 amp)
+{
+	if (!amp)
+		return 0;
+	return (int)(get_random_u32() % (2 * amp + 1)) - (int)amp;
+}
+
+/*
+ * Map an SNR knob in dB to a uniform noise amplitude: every 6 dB halves
+ * the amplitude, starting from full scale. 0 disables the noise source.
+ */
+static u32 qsim_noise_amp(const struct qsim_state *st, unsigned int snr_db)
+{
+	unsigned int shift;
+
+	if (!snr_db)
+		return 0;
+	shift = min_t(unsigned int, snr_db, QSIM_SNR_DB_MAX) / 6;
+	return shift < 16 ? qsim_max_code(st) >> shift : 0;
+}
+
+static int qsim_clamp_code(const struct qsim_state *st, int value)
+{
+	return clamp_t(int, value, 0, (int)qsim_max_code(st));
+}
+
+/* Scale by a gain in milli-units (1000 = 1.0x), rounding to nearest. */
+static int qsim_apply_gain(int value, unsigned int gain_milli)
+{
+	s64 scaled = (s64)value * gain_milli;
+
+	return (int)div_s64(scaled + (scaled >= 0 ? 500 : -500), 1000);
+}
+
+u64 qsim_sample_period_ns(const struct qsim_state *st)
+{
+	unsigned int fs = st->adc_sample_rate_hz ?: st->sample_rate_hz;
+
+	return fs ? div_u64(NSEC_PER_SEC, fs) : 1000;
+}
 
 void qsim_update_resample_step(struct qsim_state *st)
 {
-    u64 num, den;
+	u64 step;
 
-    if (!st->adc_sample_rate_hz || !st->sample_rate_hz) {
-        st->resample_step_fp = QSIM_RESAMPLE_FP_ONE;
-        return;
-    }
+	if (!st->adc_sample_rate_hz || !st->sample_rate_hz) {
+		st->resample_step_fp = QSIM_RESAMPLE_FP_ONE;
+		return;
+	}
 
-    num = (u64)st->sample_rate_hz * QSIM_RESAMPLE_FP_ONE;
-    den = (u64)st->adc_sample_rate_hz;
-    st->resample_step_fp = (u32)div64_u64(num, den);
-    if (st->resample_step_fp == 0)
-        st->resample_step_fp = 1; /* avoid zero step */
+	step = div_u64((u64)st->sample_rate_hz << QSIM_RESAMPLE_FP_BITS,
+		       st->adc_sample_rate_hz);
+	st->resample_step_fp = clamp_t(u64, step, 1, U32_MAX);
 }
 
-/*
- * Apply DAC processing to an input value.
- * This simulates DAC behavior: clamping to resolution, quantization, etc.
- * Must be called with st->lock held.
- */
+/* DAC: clamp the requested code to the converter's resolution. */
 void qsim_apply_dac(struct qsim_state *st, int ch, u16 input_value)
 {
-    u16 dac_output;
+	if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
+		return;
 
-    pt_debug("start: ch=%d input=%u\n", ch, input_value);
-
-    if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
-        return;
-
-    /* Clamp to resolution */
-    if (input_value >= (1U << st->resolution_bits))
-        dac_output = (1U << st->resolution_bits) - 1;
-    else
-        dac_output = input_value;
-
-    /* Store DAC output, track previous for interpolation */
-    st->dac_prev_raw[ch] = st->dac_raw[ch];
-    st->dac_raw[ch] = dac_output;
-
-    pt_debug("end: ch=%d dac_output=%u\n", ch, dac_output);
+	st->dac_raw[ch] = min_t(u32, input_value, qsim_max_code(st));
 }
 
-/*
- * Apply per-channel delay, gain and noise to a newly written DAC sample
- * and update the corresponding loopback/ADC samples.
- *
- * This is called under st->lock from qsim_write_raw().
- */
+/* Analog channel between DAC and ADC: delay line, gain, noise, distortion. */
 void qsim_apply_loopback(struct qsim_state *st, int ch, u16 sample)
 {
-    u32 max_code;
-    unsigned int delay_len;
-    unsigned int pos;
-    u16 delayed;
-    int value;
-    unsigned int gain_milli;
-    unsigned int snr_db;
-    u32 noise_amp = 0;
+	unsigned int delay, pos;
+	u16 delayed;
+	int value;
 
-    pt_debug("start\n");
+	if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
+		return;
 
-    if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
-        return;
+	delay = min_t(unsigned int, st->loopback_delay_samples,
+		      QSIM_MAX_DELAY_SAMPLES - 1);
+	pos = st->delay_pos[ch];
 
-    max_code = (1U << st->resolution_bits) - 1U;
+	/* Circular delay line: write at pos, read "delay" samples behind. */
+	st->delay_buf[ch][pos] = sample;
+	delayed = st->delay_buf[ch][(pos + QSIM_MAX_DELAY_SAMPLES - delay) %
+				    QSIM_MAX_DELAY_SAMPLES];
+	st->delay_pos[ch] = (pos + 1) % QSIM_MAX_DELAY_SAMPLES;
 
-    /* Cap delay to buffer depth. */
-    delay_len = st->loopback_delay_samples;
-    if (delay_len > QSIM_MAX_DELAY_SAMPLES) {
-        delay_len = QSIM_MAX_DELAY_SAMPLES;
-    }
+	value = qsim_apply_gain(delayed, st->loopback_gain_milli);
+	value += qsim_uniform_noise(qsim_noise_amp(st, st->loopback_noise_snr_db));
 
-    pos = st->delay_pos[ch];
-    st->loopback_prev[ch] = st->loopback_raw[ch];
-    st->delay_buf[ch][pos] = sample;
+	/* Second-order nonlinearity: v += ppm * v^2 / full_scale. */
+	if (st->loopback_distortion_ppm) {
+		s64 term = div_s64((s64)value * value, qsim_max_code(st));
 
-    if (delay_len == 0) {
-        delayed = sample;
-    } else {
-        unsigned int read_pos;
+		value += (int)div_s64(term * st->loopback_distortion_ppm, 1000000);
+	}
 
-        /*
-         * Simple circular buffer:
-         *  write at pos, read "delay_len" samples behind.
-         */
-        read_pos = (pos + QSIM_MAX_DELAY_SAMPLES - delay_len) %
-                   QSIM_MAX_DELAY_SAMPLES;
-        delayed = st->delay_buf[ch][read_pos];
-    }
+	st->loopback_prev[ch] = st->loopback_raw[ch];
+	st->loopback_raw[ch] = qsim_clamp_code(st, value);
+}
 
-    st->delay_pos[ch] = (pos + 1) % QSIM_MAX_DELAY_SAMPLES;
+/* ADC front end in LOOPBACK mode. */
+static void qsim_apply_default_adc(struct qsim_state *st, int ch)
+{
+	unsigned int step = st->adc_lsb_step ?: 1;
+	int value = st->loopback_raw[ch];
 
-    /* Apply gain in milli (1000 = 1.0x). */
-    gain_milli = st->loopback_gain_milli;
-    if (gain_milli > QSIM_GAIN_MILLI_MAX)
-        gain_milli = QSIM_GAIN_MILLI_MAX;
-    if (gain_milli == 0)
-        gain_milli = QSIM_GAIN_MILLI_DEFAULT;
+	/*
+	 * Linear interpolation between the previous and current loopback
+	 * sample, at the fractional position given by the DAC/ADC rate ratio.
+	 * HOLD mode still tracks the phase so switching modes is seamless.
+	 */
+	if (st->resample_mode == QSIM_RESAMPLE_LINEAR) {
+		int prev = st->loopback_prev[ch];
 
-    value = (int)delayed * (int)gain_milli;
-    value = (value + 500) / 1000;
+		value = prev + (int)(((s64)st->resample_phase_fp[ch] *
+				      (value - prev)) >> QSIM_RESAMPLE_FP_BITS);
+	}
+	st->resample_phase_fp[ch] += st->resample_step_fp;
+	while (st->resample_phase_fp[ch] >= QSIM_RESAMPLE_FP_ONE)
+		st->resample_phase_fp[ch] -= QSIM_RESAMPLE_FP_ONE;
 
-    /* Noise knob, same as before... */
-    snr_db = st->loopback_noise_snr_db;
-    if (snr_db > QSIM_SNR_DB_MAX)
-        snr_db = QSIM_SNR_DB_MAX;
+	value = qsim_apply_gain(value, st->adc_gain_milli);
+	value += st->adc_offset_lsb;
+	value += qsim_uniform_noise(qsim_noise_amp(st, st->adc_noise_snr_db));
 
-    if (snr_db > 0) {
-        unsigned int shift = snr_db / 6;
+	/* Quantise to a coarser step, rounding half away from zero. */
+	if (step > 1) {
+		int half = step / 2;
 
-        if (shift < 16)
-            noise_amp = max_code >> shift;
-        else
-            noise_amp = 0;
-    }
+		value = (value >= 0 ? value + half : value - half) / (int)step * (int)step;
+	}
 
-    if (noise_amp > 0) {
-        u32 r = get_random_u32();
-        int noise;
+	st->adc_raw[ch] = qsim_clamp_code(st, value);
+}
 
-        noise = (int)(r % (2 * noise_amp + 1)) - (int)noise_amp;
-        value += noise;
-    }
+/* RAMP: sawtooth from 0 to full scale at ramp_freq_hz. */
+static void qsim_run_mode_ramp(struct qsim_state *st, int ch)
+{
+	u32 period, pos;
 
-    /* Optional simple nonlinearity: quadratic term scaled in ppm */
-    if (st->loopback_distortion_ppm) {
-        s64 term = (s64)value * (s64)value;
-        term = div_s64(term, (s64)max_code ? (s64)max_code : 1);
-        term = div_s64(term * (s64)st->loopback_distortion_ppm, 1000000LL);
-        value += (int)term;
-    }
+	if (!st->sample_rate_hz || !st->ramp_freq_hz)
+		return;
 
-    if (value < 0)
-        value = 0;
-    if (value > (int)max_code)
-        value = (int)max_code;
+	period = max(st->sample_rate_hz / st->ramp_freq_hz, 2U);
+	pos = st->sample_index % period;
+	st->adc_raw[ch] = div_u64((u64)pos * qsim_max_code(st), period - 1);
+}
 
-    st->loopback_raw[ch] = (u16)value;
+/* SINE: full-scale sine at sine_freq_hz, interpolated from the kernel's table. */
+static void qsim_run_mode_sine(struct qsim_state *st, int ch)
+{
+	u32 period, pos, mdeg, deg;
+	s32 v1, v2;
+	s64 s;
 
-    pr_info("qsim: apply_loopback ch=%d delayed=%u value=%d loopback_raw=%u "
-            "delay_len=%u gain_milli=%u snr_db=%u\n",
-            ch, delayed, value, st->loopback_raw[ch],
-            delay_len, gain_milli, snr_db);
-    pt_debug("end\n");
+	if (!st->sample_rate_hz || !st->sine_freq_hz)
+		return;
+
+	period = max(st->sample_rate_hz / st->sine_freq_hz, 2U);
+	pos = st->sample_index % period;
+
+	/*
+	 * Not fixp_sin32_rad(): it divides by twopi / 360, which is zero for
+	 * periods under 360 samples (a divide error in the kernel), and it
+	 * BUG()s for periods over 2^18. Interpolate the 1-degree table here
+	 * instead, in millidegrees, which works for any period.
+	 */
+	mdeg = div_u64((u64)pos * 360000, period);
+	deg = mdeg / 1000;
+	v1 = fixp_sin32(deg);
+	v2 = fixp_sin32(deg + 1);
+	s = v1 + div_s64((s64)(v2 - v1) * (mdeg % 1000), 1000);	/* [-0x7fffffff, 0x7fffffff] */
+	/* div64_u64, not div_s64(): the divisor does not fit in 32 bits. */
+	st->adc_raw[ch] = div64_u64((u64)(s + 0x7fffffffLL) * qsim_max_code(st),
+				    2ULL * 0x7fffffff);
+}
+
+/* QUANTUM: loopback ADC result plus a small dither of -16..+15 LSB. */
+static void qsim_run_mode_quantum(struct qsim_state *st, int ch)
+{
+	qsim_apply_default_adc(st, ch);
+	st->adc_raw[ch] = qsim_clamp_code(st, st->adc_raw[ch] +
+					  (int)(get_random_u32() & 0x1f) - 16);
+}
+
+/* PATTERN: play back an uploaded table, pattern_repeat extra times. */
+static void qsim_run_mode_pattern(struct qsim_state *st, int ch)
+{
+	if (!st->pattern_table || !st->pattern_length) {
+		st->adc_raw[ch] = 0;
+		return;
+	}
+
+	if (st->pattern_pos >= st->pattern_length) {
+		if (st->pattern_repeat > 0) {
+			st->pattern_pos = 0;
+			st->pattern_repeat--;
+		} else {
+			st->pattern_pos = st->pattern_length - 1;
+		}
+	}
+
+	st->adc_raw[ch] = st->pattern_table[st->pattern_pos * QSIM_NUM_CHANNELS + ch];
 }
 
 /*
- * Default ADC processing (LOOPBACK mode):
- * Applies ADC gain, offset, noise, and quantization to loopback signal.
+ * QUANTUM_RESP: a first-order response (like a readout resonator ringing
+ * up) that follows the loopback ADC value with time constant
+ * quantum_decay_time_ns, plus uniform readout noise of
+ * +/- quantum_noise_level LSB. State is kept in LSB << 16.
  */
-void qsim_apply_default_adc(struct qsim_state *st, int ch)
+static void qsim_run_mode_quantum_response(struct qsim_state *st, int ch)
 {
-    u32 max_code;
-    int value;
-    unsigned int gain_milli;
-    unsigned int snr_db;
-    unsigned int step;
-    u32 noise_amp = 0;
+	u64 dt = qsim_sample_period_ns(st);
+	u32 tau = st->quantum_decay_time_ns;
+	s64 alpha, target;
+	int value;
 
-    pt_debug("start\n");
+	qsim_apply_default_adc(st, ch);
+	target = (s64)st->adc_raw[ch] << 16;
 
-    if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
-        return;
+	/* alpha = dt / tau in 16.16 fixed point, saturated at 1.0. */
+	alpha = (!tau || dt >= tau) ? 1 << 16 : div_u64(dt << 16, tau);
+	st->quantum_state[ch] += ((target - st->quantum_state[ch]) * alpha) >> 16;
 
-    max_code = (1U << st->resolution_bits) - 1U;
-
-    /* Start from loopback node with optional resampling/interp */
-    value = st->loopback_raw[ch];
-    if (st->resample_mode == QSIM_RESAMPLE_LINEAR) {
-        int curr = st->loopback_raw[ch];
-        int prev = st->loopback_prev[ch];
-        int diff = curr - prev;
-        int interp = prev + (int)(((s64)st->resample_phase_fp[ch] * diff) >> QSIM_RESAMPLE_FP_BITS);
-        value = interp;
-        /* Advance phase; wrap and update prev when reaching next sample */
-        st->resample_phase_fp[ch] += st->resample_step_fp;
-        if (st->resample_phase_fp[ch] >= QSIM_RESAMPLE_FP_ONE) {
-            st->resample_phase_fp[ch] -= QSIM_RESAMPLE_FP_ONE;
-            st->loopback_prev[ch] = st->loopback_raw[ch];
-        }
-    } else {
-        /* HOLD mode: still advance phase to track position */
-        st->resample_phase_fp[ch] += st->resample_step_fp;
-        if (st->resample_phase_fp[ch] >= QSIM_RESAMPLE_FP_ONE)
-            st->resample_phase_fp[ch] -= QSIM_RESAMPLE_FP_ONE;
-    }
-
-    /* ADC gain in milli (separate from loopback gain). */
-    gain_milli = st->adc_gain_milli;
-    if (gain_milli == 0)
-        gain_milli = QSIM_ADC_GAIN_MILLI_DEFAULT;
-    if (gain_milli > QSIM_ADC_GAIN_MILLI_MAX)
-        gain_milli = QSIM_ADC_GAIN_MILLI_MAX;
-
-    value = value * (int)gain_milli;
-    value = (value + 500) / 1000;
-
-    /* ADC offset in LSBs (signed). */
-    value += st->adc_offset_lsb;
-
-    /* Extra ADC noise knob (same rough mapping as loopback). */
-    snr_db = st->adc_noise_snr_db;
-    if (snr_db > QSIM_ADC_SNR_DB_MAX)
-        snr_db = QSIM_ADC_SNR_DB_MAX;
-
-    if (snr_db > 0) {
-        unsigned int shift = snr_db / 6;
-
-        if (shift < 16)
-            noise_amp = max_code >> shift;
-        else
-            noise_amp = 0;
-    }
-
-    if (noise_amp > 0) {
-        u32 r = get_random_u32();
-        int noise;
-
-        /* Uniform noise in [-noise_amp, +noise_amp]. */
-        noise = (int)(r % (2 * noise_amp + 1)) - (int)noise_amp;
-        value += noise;
-    }
-
-    /* Quantisation: step in LSBs (>=1). */
-    step = st->adc_lsb_step;
-    if (step == 0)
-        step = 1;
-
-    if (step > 1) {
-        int half = (int)(step / 2);
-
-        if (value >= 0)
-            value = ((value + half) / (int)step) * (int)step;
-        else
-            value = ((value - half) / (int)step) * (int)step;
-    }
-
-    /* Clamp to ADC range. */
-    if (value < 0)
-        value = 0;
-    if (value > (int)max_code)
-        value = (int)max_code;
-
-    st->adc_raw[ch] = (u16)value;
-
-    pr_info("qsim: adc_update ch=%d loopback_raw=%u adc_raw=%u "
-            "gain_milli=%u offset_lsb=%d snr_db=%u step=%u\n",
-            ch, st->loopback_raw[ch], st->adc_raw[ch],
-            gain_milli, st->adc_offset_lsb, snr_db, step);
-    pt_debug("end\n");
+	value = (int)(st->quantum_state[ch] >> 16);
+	value += qsim_uniform_noise(st->quantum_noise_level);
+	st->adc_raw[ch] = qsim_clamp_code(st, value);
 }
-
-/*
- * RAMP mode:
- *
- * Continuous-time ideal sawtooth:
- *    x_ramp(t) = code_min +
- *                (code_max - code_min) * frac(f_ramp * t)
- *
- * Discrete-time (n-th sample at fs):
- *    x_ramp[n] = code_min +
- *                (code_max - code_min) *
- *                frac(n * f_ramp / f_s)
- *
- * Here we implement it as:
- *  - period_samples = f_s / f_ramp   (integer)
- *  - pos = sample_index % period_samples
- *  - code = code_max * pos / (period_samples - 1)
- *
- * Note: All channels get the same ramp waveform (no phase offset).
- */
-void qsim_run_mode_ramp(struct qsim_state *st, int ch)
-{
-    u32 fs = st->sample_rate_hz;
-    u32 f = st->ramp_freq_hz;
-    u32 period_samples;
-    u32 pos;
-    u32 max_code;
-    u16 code;
-
-    pt_debug("start\n");
-
-    if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
-        return;
-
-    if (!fs || !f)
-        return;
-
-    period_samples = fs / f;
-    if (period_samples < 2)
-        period_samples = 2;
-
-    pos = (u32)(st->sample_index % period_samples);
-
-    max_code = (1U << st->resolution_bits) - 1U;
-    code = (u16)((u64)pos * max_code / (period_samples - 1));
-
-    st->adc_raw[ch] = code;
-    pt_debug("end\n");
-}
-
-/*
- * SINE mode:
- *  - Use a small lookup table representing one sine period.
- *  - Map sample_index -> table index based on fs and sine_freq_hz.
- *  - All channels get the same sine waveform (no phase offset).
- */
-static const u16 qsim_sine_table[QSIM_SINE_TABLE_SIZE] = {
-    /* 12-bit approx sine: offset ~2048, amplitude ~1800 */
-    2048, 2810, 3490, 3960,
-    4095, 3960, 3490, 2810,
-    2048, 1285,  605,  135,
-       0,  135,  605, 1285,
-};
-
-void qsim_run_mode_sine(struct qsim_state *st, int ch)
-{
-    u32 fs = st->sample_rate_hz;
-    u32 f = st->sine_freq_hz;
-    u32 period_samples;
-    u32 pos;
-    u32 idx;
-    u16 sample;
-    u32 max_code;
-
-    pt_debug("start\n");
-
-    if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
-        return;
-
-    if (!fs || !f)
-        return;
-
-    period_samples = fs / f;
-    if (period_samples < QSIM_SINE_TABLE_SIZE)
-        period_samples = QSIM_SINE_TABLE_SIZE;
-
-    pos = (u32)(st->sample_index % period_samples);
-
-    idx = (u32)((u64)pos * QSIM_SINE_TABLE_SIZE / period_samples);
-    if (idx >= QSIM_SINE_TABLE_SIZE)
-        idx = QSIM_SINE_TABLE_SIZE - 1;
-
-    sample = qsim_sine_table[idx];
-
-    /* Adjust to resolution_bits if not 12. */
-    if (st->resolution_bits > 12)
-        sample <<= (st->resolution_bits - 12);
-    else if (st->resolution_bits < 12)
-        sample >>= (12 - st->resolution_bits);
-
-    max_code = (1U << st->resolution_bits) - 1U;
-    if (sample > max_code)
-        sample = max_code;
-
-    st->adc_raw[ch] = sample;
-    pt_debug("end\n");
-}
-
-/*
- * QUANTUM mode:
- *  - Start from normal ADC output (loopback -> ADC),
- *  - then add small non-linear random dither.
- *  - Uses loopback_raw[] as the "physics" input.
- */
-void qsim_run_mode_quantum(struct qsim_state *st, int ch)
-{
-    u32 max_code = (1U << st->resolution_bits) - 1U;
-    int v;
-    u32 r;
-
-    pt_debug("start\n");
-
-    if (ch < 0 || ch >= QSIM_NUM_CHANNELS) {
-        return;
-    }
-
-    qsim_apply_default_adc(st, ch);
-
-    r = get_random_u32();
-    v = st->adc_raw[ch];
-
-    v += (int)(r & 0x1F) - 16;
-
-    if (v < 0) {
-        v = 0;
-    }
-
-    if (v > (int)max_code) {
-        v = (int)max_code;
-    }
-
-    st->adc_raw[ch] = (u16)v;
-    pt_debug("end\n");
-}
-
 
 void qsim_apply_adc(struct qsim_state *st, int ch)
 {
-    pt_debug("start\n");
+	if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
+		return;
 
-    if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
-        return;
-
-    switch (st->mode[ch]) {
-    case QSIM_MODE_LOOPBACK:
-        qsim_apply_default_adc(st, ch);
-        break;
-
-    case QSIM_MODE_RAMP:
-        qsim_run_mode_ramp(st, ch);
-        break;
-
-    case QSIM_MODE_SINE:
-        qsim_run_mode_sine(st, ch);
-        break;
-
-    case QSIM_MODE_QUANTUM:
-        qsim_run_mode_quantum(st, ch);
-        break;
-
-    case QSIM_MODE_PATTERN:
-        qsim_run_mode_pattern(st, ch);
-        break;
-
-    case QSIM_MODE_QUANTUM_RESP:
-        qsim_run_mode_quantum_response(st, ch);
-        break;
-
-    default:
-        qsim_apply_default_adc(st, ch);
-        break;
-    }
-    pt_debug("end\n");
+	switch (st->mode[ch]) {
+	case QSIM_MODE_RAMP:
+		qsim_run_mode_ramp(st, ch);
+		break;
+	case QSIM_MODE_SINE:
+		qsim_run_mode_sine(st, ch);
+		break;
+	case QSIM_MODE_QUANTUM:
+		qsim_run_mode_quantum(st, ch);
+		break;
+	case QSIM_MODE_PATTERN:
+		qsim_run_mode_pattern(st, ch);
+		break;
+	case QSIM_MODE_QUANTUM_RESP:
+		qsim_run_mode_quantum_response(st, ch);
+		break;
+	case QSIM_MODE_LOOPBACK:
+	default:
+		qsim_apply_default_adc(st, ch);
+		break;
+	}
 }
 
-void qsim_run_mode_pattern(struct qsim_state *st, int ch)
+/*
+ * Advance the whole chain by one sample, using the currently latched DAC
+ * codes, and fill @scan with the result. The timestamp is the virtual
+ * sample clock or the real time, depending on timestamp_mode.
+ */
+void qsim_clock_chain_locked(struct qsim_state *st, struct qsim_scan *scan)
 {
-    u16 sample;
-    
-    pt_debug("start\n");
-    
-    if (ch < 0 || ch >= QSIM_NUM_CHANNELS) {
-        return;
-    }
-    
-    if (!st->pattern_table || st->pattern_length == 0) {
-        st->adc_raw[ch] = 0;
-        pt_debug("end: no pattern\n");
-        return;
-    }
-    
-    if (st->pattern_pos >= st->pattern_length) {
-        if (st->pattern_repeat > 0) {
-            st->pattern_pos = 0;
-            st->pattern_repeat--;
-        } else {
-            st->pattern_pos = st->pattern_length - 1;
-        }
-    }
-    
-    sample = st->pattern_table[st->pattern_pos * QSIM_NUM_CHANNELS + ch];
-    st->adc_raw[ch] = sample;
-    
-    if (ch == QSIM_NUM_CHANNELS - 1) {
-        st->pattern_pos++;
-    }
-    
-    pt_debug("end\n");
+	int ch;
+
+	for (ch = 0; ch < QSIM_NUM_CHANNELS; ch++) {
+		qsim_apply_loopback(st, ch, st->dac_raw[ch]);
+		qsim_apply_adc(st, ch);
+
+		scan->data[QSIM_SCAN_DAC0 + ch] = st->dac_raw[ch];
+		scan->data[QSIM_SCAN_LOOPBACK0 + ch] = st->loopback_raw[ch];
+		scan->data[QSIM_SCAN_ADC0 + ch] = st->adc_raw[ch];
+	}
+
+	if (st->pattern_table && st->pattern_pos < st->pattern_length)
+		st->pattern_pos++;
+	st->sample_index++;
+
+	if (st->timestamp_mode == QSIM_TS_MODE_VIRTUAL) {
+		scan->timestamp = st->virtual_timestamp_ns;
+		st->virtual_timestamp_ns += qsim_sample_period_ns(st);
+	} else {
+		scan->timestamp = ktime_get_ns();
+	}
+	st->last_timestamp_ns = scan->timestamp;
 }
-
-void qsim_run_mode_quantum_response(struct qsim_state *st, int ch)
-{
-    u32 max_code = (1U << st->resolution_bits) - 1U;
-    int value;
-    u64 now_ns;
-    u64 decay_factor;
-    u32 r;
-    
-    pt_debug("start\n");
-    
-    if (ch < 0 || ch >= QSIM_NUM_CHANNELS)
-        return;
-    
-    qsim_apply_default_adc(st, ch);
-    value = st->adc_raw[ch];
-    
-    if (st->timestamp_mode == QSIM_TS_MODE_VIRTUAL) {
-        u64 sample_period_ns;
-        unsigned int fs = st->adc_sample_rate_hz ? st->adc_sample_rate_hz : st->sample_rate_hz;
-        if (fs > 0) {
-            sample_period_ns = 1000000000ULL / (u64)fs;
-        } else {
-            sample_period_ns = 1000ULL;
-        }
-        now_ns = st->virtual_timestamp_ns;
-    } else {
-        now_ns = ktime_get_ns();
-    }
-    
-    if (st->quantum_decay_time_ns > 0) {
-        s64 dt = (s64)(now_ns - st->virtual_timestamp_ns);
-        if (dt > 0 && st->quantum_decay_time_ns > 0) {
-            decay_factor = (u64)st->quantum_decay_time_ns - (u64)dt;
-            if (decay_factor < st->quantum_decay_time_ns) {
-                value = (int)((s64)st->quantum_state[ch] * (s64)decay_factor / (s64)st->quantum_decay_time_ns);
-            } else {
-                value = st->quantum_state[ch];
-            }
-        }
-    }
-    
-    if (st->quantum_noise_level > 0) {
-        int noise;
-        r = get_random_u32();
-        noise = (int)(r % (2 * st->quantum_noise_level + 1)) - (int)st->quantum_noise_level;
-        value += noise;
-    }
-    
-    value = (value + st->adc_raw[ch]) / 2;
-    
-    st->quantum_state[ch] = (u16)value;
-    
-    if (value < 0) {
-        value = 0;
-    }
-
-    if (value > (int)max_code) {
-        value = (int)max_code;
-    }
-    
-    st->adc_raw[ch] = (u16)value;
-    pt_debug("end\n");
-}
-

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += qsim.o
+qsim-y := main.o channels.o iio.o signal.o trigger.o attrs.o batch.o
+
+# make QSIM_DEBUG=1 enables the qsim_dbg() trace points.
+ifeq ($(QSIM_DEBUG),1)
+ccflags-y += -DQSIM_DEBUG_ENABLE
+endif

@@ -1,188 +1,147 @@
 // SPDX-License-Identifier: GPL-2.0-only
-
+/*
+ * qsim triggers and the buffered capture path.
+ *
+ * qsim registers three IIO triggers on the ADC device:
+ *   <name>-trigger  software trigger, fired by writing trigger_fire
+ *   <name>-timer    periodic trigger driven by an hrtimer
+ *   <name>-ext      simulated external trigger input (ext_trigger_fire)
+ *
+ * Whichever one is selected as current_trigger, each firing clocks the
+ * signal chain once and pushes a scan into the IIO buffer.
+ */
 
 #include "qsim.h"
-#include <linux/iio/trigger.h>
-#include <linux/iio/trigger_consumer.h>
-#include <linux/iio/triggered_buffer.h> 
-#include <linux/hrtimer.h>
-#include <linux/string.h>
 
-static void qsim_prepare_scan_locked(struct qsim_state *st,
-                                     u16 *scan,
-                                     u64 *timestamp_ns)
+/* Caller holds st->lock. */
+void qsim_push_scan(struct qsim_state *st, struct qsim_scan *scan)
 {
-    int ch;
+	int ret;
 
-    for (ch = 0; ch < QSIM_NUM_CHANNELS; ch++) {
-        qsim_apply_loopback(st, ch, st->dac_raw[ch]);
-        qsim_apply_adc(st, ch);
+	if (!st->buffer_setup || !iio_buffer_enabled(st->adc_indio))
+		return;
 
-        scan[QSIM_SCAN_DAC0 + ch] = st->dac_raw[ch];
-        scan[QSIM_SCAN_LOOPBACK0 + ch] = st->loopback_raw[ch];
-        scan[QSIM_SCAN_ADC0 + ch] = st->adc_raw[ch];
-    }
-
-    st->sample_index++;
-
-    if (st->timestamp_mode == QSIM_TS_MODE_VIRTUAL) {
-        u64 sample_period_ns;
-        unsigned int fs = st->adc_sample_rate_hz ? st->adc_sample_rate_hz : st->sample_rate_hz;
-
-        if (fs > 0) {
-            sample_period_ns = 1000000000ULL / (u64)fs;
-        } else {
-            sample_period_ns = 1000ULL;
-        }
-
-        *timestamp_ns = st->virtual_timestamp_ns;
-        st->virtual_timestamp_ns += sample_period_ns;
-    } else {
-        *timestamp_ns = ktime_get_ns();
-        st->virtual_timestamp_ns = *timestamp_ns;
-    }
+	ret = iio_push_to_buffers_with_ts(st->adc_indio, scan, sizeof(*scan),
+					  scan->timestamp);
+	if (ret)
+		st->buffer_overflow_count++;
 }
 
-void qsim_trigger_scan(struct iio_dev *indio_dev)
+/*
+ * Bottom half of every trigger attached to the ADC device. Runs in a
+ * kernel thread (or nested in the context that fired the trigger), so it
+ * may sleep and take st->lock.
+ */
+irqreturn_t qsim_trigger_handler(int irq, void *p)
 {
-    struct qsim_state *st = qsim_state_from_indio(indio_dev);
-    struct iio_dev *target = indio_dev;
-    u16 scan[QSIM_NUM_CHANNELS * 3]; /* DAC[0..3], LOOPBACK[0..3], ADC[0..3] */
-    u64 timestamp_ns = 0;
-    bool push = false;
+	struct iio_poll_func *pf = p;
+	struct iio_dev *indio_dev = pf->indio_dev;
+	struct qsim_state *st = qsim_state_from_indio(indio_dev);
+	struct qsim_scan scan = { };
 
-    pt_debug("start: mode=%d\n", st->operating_mode);
+	mutex_lock(&st->lock);
 
-    if (!qsim_is_adc(indio_dev) && st->adc_indio) {
-        target = st->adc_indio;
-    }
+	if (st->sync_start_pending) {
+		st->sync_start_pending = false;
+		st->sync_trigger_sequence++;
+		st->capture_count = 0;
+		st->capture_active = st->capture_samples > 0;
+	}
 
-    mutex_lock(&st->lock);
+	if (st->capture_samples > 0) {
+		if (!st->capture_active || st->capture_count >= st->capture_samples) {
+			st->capture_active = false;
+			goto out;
+		}
+		if (++st->capture_count >= st->capture_samples)
+			st->capture_active = false;
+	}
 
-    if (st->operating_mode != QSIM_OP_MODE_SINGLE) {
-        mutex_unlock(&st->lock);
-        pt_debug("end: not in single mode\n");
-        return;
-    }
+	qsim_clock_chain_locked(st, &scan);
+	qsim_push_scan(st, &scan);
+out:
+	mutex_unlock(&st->lock);
+	iio_trigger_notify_done(indio_dev->trig);
+	return IRQ_HANDLED;
+}
 
-    if (qsim_is_adc(target) && st->trigger && st->buffer) {
-        mutex_unlock(&st->lock);
-        iio_trigger_poll_nested(st->trigger);
-    } else {
-        qsim_prepare_scan_locked(st, scan, &timestamp_ns);
-        if (st->buffer) {
-            push = true;
-        }
-        mutex_unlock(&st->lock);
+static bool qsim_trigger_is_ours(struct qsim_state *st, struct iio_trigger *trig)
+{
+	return trig && (trig == st->trigger || trig == st->timer_trigger ||
+			trig == st->ext_trigger);
+}
 
-        if (push) {
-            qsim_push_sample(indio_dev, scan, timestamp_ns);
-        }
-    }
+/*
+ * trigger_process_scan: clock the chain once in SINGLE mode. If a buffer
+ * is running on one of our triggers, go through that trigger so the scan
+ * lands in the buffer; otherwise just update the *_raw values.
+ */
+int qsim_trigger_scan(struct iio_dev *indio_dev)
+{
+	struct qsim_state *st = qsim_state_from_indio(indio_dev);
+	struct iio_dev *adc = st->adc_indio;
+	struct iio_trigger *trig = NULL;
+	struct qsim_scan scan = { };
 
-    pt_debug("end: processed all channels\n");
+	mutex_lock(&st->lock);
+	if (st->operating_mode != QSIM_OP_MODE_SINGLE) {
+		mutex_unlock(&st->lock);
+		return -EBUSY;
+	}
+
+	if (st->buffer_setup && iio_buffer_enabled(adc) &&
+	    qsim_trigger_is_ours(st, adc->trig))
+		trig = adc->trig;
+	else
+		qsim_clock_chain_locked(st, &scan);
+	mutex_unlock(&st->lock);
+
+	/* Process context: run the trigger's consumers synchronously. */
+	if (trig)
+		iio_trigger_poll_nested(trig);
+	return 0;
 }
 
 void qsim_fire_trigger(struct iio_dev *indio_dev)
 {
-    struct qsim_state *st = qsim_state_from_indio(indio_dev);
-    struct iio_dev *adc_dev = indio_dev;
+	struct qsim_state *st = qsim_state_from_indio(indio_dev);
 
-    if (!qsim_is_adc(indio_dev) && st->adc_indio) {
-        adc_dev = st->adc_indio;
-    }
-
-    st = qsim_state_from_indio(adc_dev);
-
-    if (!st->trigger) {
-        pt_debug("fire_trigger: no trigger registered\n");
-        return;
-    }
-
-    iio_trigger_poll_nested(st->trigger);
+	if (st->trigger)
+		iio_trigger_poll_nested(st->trigger);
 }
 
-irqreturn_t qsim_trigger_handler(int irq, void *p)
-{
-    struct iio_poll_func *pf = p;
-    struct iio_dev *indio_dev = pf->indio_dev;
-    struct qsim_state *st = qsim_state_from_indio(indio_dev);
-    u16 scan[QSIM_NUM_CHANNELS * 3];
-    u64 timestamp_ns = 0;
-
-    mutex_lock(&st->lock);
-    
-    if (st->sync_start_pending) {
-        st->sync_start_pending = false;
-        st->sync_aligned = true;
-        st->sync_trigger_sequence++;
-        st->capture_count = 0;
-        if (st->capture_samples > 0) {
-            st->capture_active = true;
-        }
-    }
-    
-    if (st->capture_active && st->capture_samples > 0) {
-        if (st->capture_count >= st->capture_samples) {
-            st->capture_active = false;
-            mutex_unlock(&st->lock);
-            iio_trigger_notify_done(indio_dev->trig);
-            return IRQ_HANDLED;
-        }
-        st->capture_count++;
-    }
-    
-    if (st->dac_buffer && st->operating_mode == QSIM_OP_MODE_BUFFER) {
-        qsim_process_dac_buffer(st);
-    }
-    
-    if (st->sync_aligned) {
-        st->sync_aligned = false;
-    }
-    
-    qsim_prepare_scan_locked(st, scan, &timestamp_ns);
-    
-    if (st->buffer) {
-        /* TODO: Implement proper buffer size checking for kernel 5.15 */
-    }
-    
-    mutex_unlock(&st->lock);
-
-    iio_push_to_buffers_with_timestamp(indio_dev, scan, timestamp_ns);
-    iio_trigger_notify_done(indio_dev->trig);
-
-    return IRQ_HANDLED;
-}
-
-irqreturn_t qsim_dac_trigger_handler(int irq, void *p)
-{
-    struct iio_poll_func *pf = p;
-    struct iio_dev *indio_dev = pf->indio_dev;
-    struct qsim_state *st = qsim_state_from_indio(indio_dev);
-
-    mutex_lock(&st->lock);
-    qsim_process_dac_buffer(st);
-    mutex_unlock(&st->lock);
-
-    iio_trigger_notify_done(indio_dev->trig);
-    return IRQ_HANDLED;
-}
-
+/*
+ * hrtimer callback: hard-IRQ context. It must not sleep, so it uses
+ * iio_trigger_poll(), which defers the consumers to their IRQ threads.
+ * (Calling iio_trigger_poll_nested() here, which runs the consumers -- and
+ * their mutex_lock() -- directly, is a "scheduling while atomic" bug.)
+ */
 enum hrtimer_restart qsim_timer_trigger_callback(struct hrtimer *timer)
 {
-    struct qsim_state *st = container_of(timer, struct qsim_state, timer);
-    
-    if (st->timer_trigger && st->timer_running) {
-        iio_trigger_poll_nested(st->timer_trigger);
-        hrtimer_forward_now(timer, st->timer_period);
-        return HRTIMER_RESTART;
-    }
-    
-    return HRTIMER_NORESTART;
+	struct qsim_state *st = container_of(timer, struct qsim_state, timer);
+
+	if (!READ_ONCE(st->timer_running) || !st->timer_trigger)
+		return HRTIMER_NORESTART;
+
+	iio_trigger_poll(st->timer_trigger);
+	hrtimer_forward_now(timer, st->timer_period);
+	return HRTIMER_RESTART;
 }
 
-void qsim_process_dac_buffer(struct qsim_state *st)
+static int qsim_set_trigger_state(struct iio_trigger *trig, bool state)
 {
-    pt_debug("DAC buffer processing: using batch buffer system\n");    
+	qsim_dbg("%s -> %d\n", trig->name, state);
+	return 0;
 }
 
+/* Only the qsim ADC device that owns a trigger may use it. */
+static int qsim_trigger_validate_device(struct iio_trigger *trig,
+					struct iio_dev *indio_dev)
+{
+	return iio_trigger_get_drvdata(trig) == indio_dev ? 0 : -EINVAL;
+}
+
+const struct iio_trigger_ops qsim_trigger_ops = {
+	.set_trigger_state = qsim_set_trigger_state,
+	.validate_device = qsim_trigger_validate_device,
+};

@@ -280,3 +280,17 @@ logs/*
 .pytest_cache/*
 **/venv/**
 .idea
+# qsim
+.venv/
+.vm-logs/
+*.ko
+*.mod
+*.mod.c
+*.o
+*.cmd
+.*.cmd
+Module.symvers
+modules.order
+.vm-logs-*.txt
+.build.txt
+.qsim-vm/

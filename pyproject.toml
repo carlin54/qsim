@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyqsim"
+version = "1.0.0"
+description = "Python bindings and reference model for the qsim IIO signal-chain simulator"
+readme = "README.md"
+license = "GPL-2.0-only"
+requires-python = ">=3.12"
+classifiers = [
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: System :: Hardware :: Hardware Drivers",
+]
+dependencies = ["numpy>=2.3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.0", "ruff>=0.15"]
+examples = ["matplotlib>=3.10"]
+
+[tool.setuptools]
+packages = ["pyqsim"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+log_cli_level = "INFO"
+# A test stuck in the kernel or in a retry loop dumps every thread's stack.
+faulthandler_timeout = 120
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF005"]
